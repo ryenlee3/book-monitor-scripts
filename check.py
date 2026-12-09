@@ -2,6 +2,7 @@
 # book-monitor v0.10 checker: check.py note.json note.html note.txt [facts_email.txt] | check.py --admin admin.json admin.txt
 # facts_email.txt: the 06:45 "Book facts" email saved as text; required whenever note.json has "facts". Nov 9: its
 # MARKET FACTS block, when present, is checked against note.json "market_facts" and every market number shown.
+# Dec 9: FAIL if the source is stock-engine's screener email, or a screener line reached the note (check_screener).
 import json, re, sys, html, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from render import SITE_URL, SITE_LABEL
@@ -170,6 +171,27 @@ def check_site_link(h):
     return F
 
 
+SCREENER_MARKER = "SCREENER (research funnel"  # first line of stock-engine's screener email (screener/report.py MARKER)
+SCREENER_LINE = re.compile(r"^[ \t]*breakdown [A-Z0-9.\-]+[ \t]*$", re.M)  # its queue lines, e.g. "breakdown SHOP.TO"
+
+
+def check_screener(h, t, src_text):
+    """Dec 9: the stock-engine screener sends its own email ("Screener <date>: queue N") to the same inbox. FAIL only
+    on positive evidence that it reached the note: the source email is the screener's (its marker line, or a
+    "Screener" subject at the top), or the note carries its marker or a whole "breakdown TICKER" line. A Book facts
+    email needs no particular first line (real ones begin "Book facts ..." or "No change ..."), so none is required."""
+    F = []
+    if src_text is not None:
+        top = src_text.lstrip().split("\n", 1)[0]
+        if SCREENER_MARKER in src_text or re.match(r"(Subject:\s*)?Screener \d{4}-\d{2}-\d{2}", top):
+            F.append("The source email is the screener email, not the Book facts email")
+    for x, what in ((html.unescape(re.sub(r"<[^>]+>", "\n", h)), "HTML"), (t, "plain text")):
+        if SCREENER_MARKER in x:
+            F.append("Screener marker line in the note's " + what)
+        F += ["Screener queue line in the note's %s: %s" % (what, m.group(0).strip()) for m in SCREENER_LINE.finditer(x)]
+    return F
+
+
 def check_note(dp, hp, tp, fp=None):
     d, h, t = json.load(open(dp, encoding="utf-8")), open(hp, encoding="utf-8").read(), open(tp, encoding="utf-8").read()
     src_text = open(fp, encoding="utf-8").read() if fp else None
@@ -177,6 +199,7 @@ def check_note(dp, hp, tp, fp=None):
     F2, W2 = check_market(d, h, src_text)
     F, W = F + F2, W + W2
     F += check_site_link(h)
+    F += check_screener(h, t, src_text)
     da = with_facts(d)
     vt = html.unescape(re.sub(r"<[^>]+>", " ", h))
     if re.search(URL, vt):
