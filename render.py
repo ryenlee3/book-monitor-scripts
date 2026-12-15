@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# book-monitor v0.14 renderer (Dec 15: CROSSINGS section, breadth row, v0.14 layout for v0.14+ notes; older notes as before)
 # book-monitor v0.10 renderer, layout B (desktop briefing; Oct 27: target gaps admin only; Nov 6: prices from the
 # engine's BOOK FACTS block; Nov 9: 5-day %, vs 52w high and the market box from the engine's facts-v2 lines and
 # MARKET FACTS block; Nov 10: an "Open your book" button to the book website first under the title):
@@ -40,6 +41,17 @@ INDEX_RE = re.compile(r"^(?P<name>S&P 500|Nasdaq 100|S&P/TSX Composite) closed a
                       r"(?P<date>\d{4}-\d{2}-\d{2})(?:, (?P<dir>up|down) (?P<pct>\d+(?:\.\d+)?)% on the day"
                       r"|(?P<flat>, unchanged on the day))?\.$")
 FX_RE = re.compile(r"^USD/CAD (?P<rate>\d+\.\d+) on (?P<date>\d{4}-\d{2}-\d{2}) \(Bank of Canada\)\.$")
+# Dec 15 (spec v0.14): the engine adds one breadth line to MARKET FACTS: the share of its universe (the month-end list it
+# names) whose last close is above its 200-day average. Shown as the market-box row "Above 200-day".
+BREADTH_RE = re.compile(r"^(?P<pct>\d+(?:\.\d+)?)% of the (?P<n>\d[\d,]*) names in our universe \((?P<list>\d{4}-\d{2}-\d{2}) list\) "
+                        r"closed above their 200-day average on (?P<date>\d{4}-\d{2}-\d{2})\.$")
+# Dec 15 (spec v0.14): the engine's CROSSINGS block, after END MARKET: one dated line per overnight event on a list name
+# ("ABBV 2026-12-14 closed above its 200-day average (182.40 vs 180.10)"), or "No crossings on <date>.", and at most
+# one "+N more events (see the site)" line. note.json "crossings" holds the lines verbatim; the note shows them as they are.
+CROSS_START, CROSS_END = "--- CROSSINGS ---", "--- END CROSSINGS ---"
+# Spec v0.14 changes the note (no Also today, AI capped at 5, pre-market only for names reporting that day). Notes of
+# earlier versions keep the earlier layout and checks, so they render and check exactly as before.
+V14 = (0, 14)
 # Nov 10: the facts-v2 52-week high is the highest daily close, which can sit below an intraday high (TradingView)
 CLOSING_HIGH = "<br>52w high = highest daily close of the past 52 weeks, not the intraday high"
 # Nov 10: the private book website (Cloudflare Workers behind Access; stock-engine book/site). One "Open your book" link at
@@ -186,6 +198,52 @@ def market_block(text):
     return _block(text, MARKET_START, MARKET_END)
 
 
+def crossings_block(text):
+    """The lines between the CROSSINGS markers of a saved email, verbatim; None without a block (emails before the
+    engine's CROSSINGS change)."""
+    return _block(text, CROSS_START, CROSS_END)
+
+
+def version_tuple(v):
+    """(major, minor) from a note's version ("v0.9" -> (0, 9), "v0.14" -> (0, 14)); (0, 0) when missing or not of that
+    form, so an unknown version is treated as old. Compared as numbers: "v0.9" < "v0.14"."""
+    m = re.match(r"^v?(\d+)\.(\d+)", str(v or "").strip())
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def is_v14(d):
+    return version_tuple(d.get("version")) >= V14
+
+
+WEEKDAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+
+
+def reporting_today(d):
+    """Tickers reporting earnings on the note's day (spec v0.14): every earnings block of kind "results", and the names
+    of a next_earnings entry dated the note's day (date_label without its weekday, "Wed Oct 21" -> "Oct 21"), with the
+    "*" (company-confirmed) mark taken off."""
+    out = {eb["ticker"] for eb in d.get("earnings") or [] if eb.get("kind") == "results" and eb.get("ticker")}
+    parts = str(d.get("date_label") or "").split()
+    day = " ".join(parts[1:] if parts and parts[0].rstrip(",") in WEEKDAYS else parts)
+    for g in d.get("next_earnings") or []:
+        if day and str(g.get("date", "")).strip() == day:
+            out |= {str(n).strip().rstrip("*").strip() for n in g.get("names") or []}
+    return out
+
+
+def without_quotes(d):
+    """A v0.14 note with every pre-market and after-hours quote dropped for names not reporting that day; an older
+    note as it is."""
+    if not is_v14(d):
+        return d
+    keep = reporting_today(d)
+    prices = dict(d["prices"])
+    for g in GROUPS:
+        prices[g] = [p if p.get("ticker") in keep else {k: v for k, v in p.items() if k not in ("premarket", "afterhours")}
+                     for p in d["prices"][g]]
+    return dict(d, prices=prices)
+
+
 def _signed(dr, v, flat):
     return 0.0 if flat else None if v is None else float(v) * (1 if dr == "up" else -1)
 
@@ -203,6 +261,11 @@ def parse_market(lines):
         m = FX_RE.match(l)
         if m:
             out["usdcad"] = {"rate": float(m.group("rate")), "date": m.group("date"), "line": l}
+            continue
+        m = BREADTH_RE.match(l)
+        if m:
+            out["breadth"] = {"pct": float(m.group("pct")), "n": int(m.group("n").replace(",", "")),
+                              "list_date": m.group("list"), "date": m.group("date"), "line": l}
     return out
 
 
@@ -223,6 +286,8 @@ def with_market(d):
             m["facts_missing"].append(k)
     if "usdcad" in M:
         m["usdcad"] = M["usdcad"]["rate"]
+    if "breadth" in M:
+        m["breadth"] = M["breadth"]["pct"]
     return dict(d, market=m)
 
 
@@ -415,8 +480,8 @@ def site_link():
 
 
 def render_note(d):
-    d = with_market(with_facts(d))
-    late, m = bool(d.get("late_run")), d["market"]
+    d = with_market(with_facts(without_quotes(d)))
+    late, m, v14 = bool(d.get("late_run")), d["market"], is_v14(d)
     prices = {p["ticker"]: p for g in ("holdings", "watchlist") for p in d["prices"][g]}
     o = [WRAP, div("font-family:%s;font-size:34px;line-height:1.1;color:%s" % (SERIF, NAVY), "Book update"),
          TB % (";width:100%;border-bottom:1px solid " + NAVY, "<tr>%s%s</tr>" % (
@@ -448,6 +513,8 @@ def render_note(d):
     mrows = [(l, v) for k, l, v in (("spx", "S&amp;P 500", pct(m.get("spx"))), ("ndx", "Nasdaq 100", pct(m.get("ndx"))),
                                     ("tsx", "S&amp;P/TSX", pct(m.get("tsx"))), ("us10y", "US 10Y", num(m.get("us10y"), "{:.2f}%") + bp),
                                     ("usdcad", "USD/CAD", num(m.get("usdcad"), "{:.4f}"))) if k not in gone]
+    if m.get("breadth") is not None:  # only from the engine's breadth line (spec v0.14); never from the web
+        mrows.append(("Above 200-day", "{:.1f}%".format(m["breadth"])))
     box = [div("margin:0 0 6px", small_caps("%s close" % e(m["day"]))),
            TB % (";width:100%;font-size:14px", "".join('<tr>%s%s</tr>' % (
                td("padding:3px 0;border-bottom:1px solid #eef1f5;color:#444444", l),
@@ -462,6 +529,10 @@ def render_note(d):
     o.append(TB % (";width:100%;margin:20px 0 0", '<tr>%s%s%s</tr>' % (
         td("vertical-align:top", "".join(left)), td("width:28px", "&nbsp;"),
         td("width:220px;vertical-align:top;border:1px solid %s;padding:12px 14px" % BOX, "".join(box)))))
+    if d.get("crossings"):  # the engine's CROSSINGS lines, verbatim, no links (spec v0.14)
+        o.append(serif_head("Crossings"))
+        o.append(div("font-size:12px;%s;margin:0 0 6px" % G, "Overnight events on your names, from the engine's Book facts."))
+        o.append("".join(div("padding:5px 0;border-top:1px solid %s;font-size:13.5px" % RULE, e(l)) for l in d["crossings"]))
 
     if d.get("earnings"):
         o.append(serif_head("Earnings"))
@@ -523,7 +594,7 @@ def render_note(d):
             left.append(div("font-size:12px;color:#444444;margin:10px 0 0;line-height:1.5",
                             '<span style="%s">Next earnings, 30 days (* company-confirmed):</span> ' % G +
                             " &middot; ".join("%s %s" % (e(g["date"]), e(", ".join(g["names"]))) for g in d["next_earnings"])))
-    if d.get("also_today"):
+    if d.get("also_today") and not v14:
         right.append(serif_head("Also today", 20, 0))
         right.append(TB % (";width:100%;font-size:13px;color:#333333", "".join(tr(
             td("width:52px;padding:4px 8px 4px 0;border-top:1px solid %s;font-weight:700;color:%s" % (RULE, INK), e(a["ticker"])),
@@ -598,8 +669,9 @@ def render_note(d):
     lb = list_block(d["list"])
     o.append(div("font-family:Menlo,Consolas,monospace;font-size:11px;color:#8a8a8a;margin:12px 0 20px;white-space:pre-wrap", e(lb)))
     o.append("</div>")
-    return compact("".join(o)).replace(SITE_SLOT, site_link(), 1), "%s\n\n%s: %s\n\nThis email is formatted; open it in a mail app that shows HTML.\n\n%s\n" % (
-        d["subject"], SITE_LABEL, SITE_URL, lb)
+    cx = ("CROSSINGS\n%s\n\n" % "\n".join(d["crossings"])) if d.get("crossings") else ""
+    return compact("".join(o)).replace(SITE_SLOT, site_link(), 1), "%s\n\n%s: %s\n\nThis email is formatted; open it in a mail app that shows HTML.\n\n%s%s\n" % (
+        d["subject"], SITE_LABEL, SITE_URL, cx, lb)
 
 
 # Size (PM proxy decision 28, 2026-11-06: check.py FAILs above 72 KB, WARNs above 60 KB; with every style inline a

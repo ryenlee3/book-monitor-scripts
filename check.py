@@ -2,17 +2,23 @@
 # book-monitor v0.10 checker: check.py note.json note.html note.txt [facts_email.txt] | check.py --admin admin.json admin.txt
 # facts_email.txt: the 06:45 "Book facts" email saved as text; required whenever note.json has "facts". Nov 9: its
 # MARKET FACTS block, when present, is checked against note.json "market_facts" and every market number shown.
+# Dec 15 (spec v0.14): CROSSINGS lines word for word against the source block, the breadth row against the MARKET
+# FACTS block, and the v0.14 rules (no Also today, no Media/Event/Dividend items, AI at most 5, pre-market and
+# after-hours quotes only for names reporting that day) for notes of version v0.14 or later; older notes as before.
 # Dec 9: FAIL if the source is stock-engine's screener email, or a screener line reached the note (check_screener).
 import json, re, sys, html, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from render import SITE_URL, SITE_LABEL
 from render import (data_checks, target_gaps, with_facts, facts_block, facts_by_sym, facts_sym, facts_v2,
-                    parse_fact, market_block, parse_market, money, pct, unwrap_log)
+                    parse_fact, market_block, parse_market, money, pct, unwrap_log, crossings_block, is_v14,
+                    reporting_today)
 BANNED = ["stocktwits.com", "boerse-express", "gurufocus.com", "marketbeat.com", "trefis.com", "tradingkey",
           "simplywall.st", "kalkine", "zacks.com", "ad-hoc-news", "defenseworld", "ts2.tech", "parameter.io",
           "reddit.com", "seekingalpha.com/instablog", "weissratings"]
 MATERIAL = {"Earnings", "Guidance", "M&A", "Management", "Legal", "Regulatory", "Rating", "Credit", "Dividend change", "Move"}
 CATEGORIES = MATERIAL | {"Release", "Filing", "Insider", "Ownership", "Analyst", "Dividend", "Media", "Event", "Update"}
+CATEGORIES_V14 = CATEGORIES - {"Media", "Event", "Dividend"}  # spec v0.14: those items are left out of the note
+AI_MAX, AI_MAX_V14 = 8, 5
 AI_CATEGORIES = {"Results", "Move", "Deal", "Funding", "Policy", "Analyst", "Strategist", "Breakthrough"}
 URL = r"https?://|www\."
 MAX_KB, WARN_KB = 72, 60  # PM proxy decision 28 (2026-11-06): FAIL above 72 KB, WARN above 60 KB
@@ -107,7 +113,7 @@ def check_facts(d, h, src_text):
     return F, W
 
 
-MARKET_LABELS = {"spx": "S&P 500", "ndx": "Nasdaq 100", "tsx": "S&P/TSX", "usdcad": "USD/CAD"}
+MARKET_LABELS = {"spx": "S&P 500", "ndx": "Nasdaq 100", "tsx": "S&P/TSX", "usdcad": "USD/CAD", "breadth": "Above 200-day"}
 SAME_DAY = re.compile(r"S&P 500 same day (\S+)")
 
 
@@ -133,7 +139,8 @@ def check_market(d, h, src_text):
                 F.append("Market facts line %d differs from the source, %s" % (k + 1, first_diff(a, b)))
     M = parse_market(src)
     W += ["Market facts line not understood: " + l[:80] for l in src if not any(v["line"] == l for v in M.values())]
-    want = {k: txt(pct(v["pct1d"])) if k != "usdcad" else "{:.4f}".format(v["rate"]) for k, v in M.items()}
+    want = {k: "{:.4f}".format(v["rate"]) if k == "usdcad" else "{:.1f}%".format(v["pct"]) if k == "breadth"
+            else txt(pct(v["pct1d"])) for k, v in M.items()}
     shown = {}
     for row in ROW.findall(h):
         cells = CELL.findall(row)
@@ -149,6 +156,48 @@ def check_market(d, h, src_text):
     if m and "spx" in want and m.group(1) != want["spx"]:
         F.append("Prices line: S&P 500 same day shows %s, the facts block says %s" % (m.group(1), want["spx"]))
     return F, W
+
+
+def check_crossings(d, h, t, src_text):
+    """Spec v0.14: note.json "crossings" word for word against the source email's CROSSINGS block, and every line shown
+    in the note's HTML and plain text. Without a source email nothing is checked; an email without the block (before
+    the engine's change) is fine as long as the note has no crossings either."""
+    F, W = [], []
+    if src_text is None:
+        return F, W
+    src = crossings_block(src_text)
+    nc = d.get("crossings")
+    if src is None:
+        if nc:
+            F.append("note.json has crossings but the source email has no CROSSINGS block")
+        return F, W
+    if not nc:
+        W.append("The source email has a CROSSINGS block but note.json has no crossings")
+        return F, W
+    if len(nc) != len(src):
+        F.append("Crossings: note.json has %d lines, the source block %d" % (len(nc), len(src)))
+    for k, (a, b) in enumerate(zip(nc, src)):
+        if a != b:
+            F.append("Crossings line %d differs from the source, %s" % (k + 1, first_diff(a, b)))
+    vh = html.unescape(re.sub(r"<[^>]+>", "\n", h))
+    F += ["Crossings line not shown in the note's %s: %s" % (what, l[:80]) for l in src
+          for x, what in ((vh, "HTML"), (t, "plain text")) if l not in x]
+    return F, W
+
+
+def check_v14(d):
+    """Spec v0.14 rules (notes of version v0.14 or later only)."""
+    F = []
+    if d.get("also_today"):
+        F.append("Also today has %d items; spec v0.14 leaves those out (list them under Dropped in the admin email)"
+                 % len(d["also_today"]))
+    keep = reporting_today(d)
+    for g in ("holdings", "watchlist"):
+        for p in d["prices"][g]:
+            for k, what in (("premarket", "pre-market"), ("afterhours", "after-hours")):
+                if p.get(k) and p.get("ticker") not in keep:
+                    F.append("%s has a %s quote but does not report earnings today" % (p.get("ticker"), what))
+    return F
 
 
 SITE_WRAP = re.compile(r'<div data-bm="site-link"[^>]*>(.*?)</div>', re.S)
@@ -200,6 +249,12 @@ def check_note(dp, hp, tp, fp=None):
     F, W = F + F2, W + W2
     F += check_site_link(h)
     F += check_screener(h, t, src_text)
+    F3, W3 = check_crossings(d, h, t, src_text)
+    F, W = F + F3, W + W3
+    v14 = is_v14(d)
+    if v14:
+        F += check_v14(d)
+    cats, ai_max = (CATEGORIES_V14, AI_MAX_V14) if v14 else (CATEGORIES, AI_MAX)
     da = with_facts(d)
     vt = html.unescape(re.sub(r"<[^>]+>", " ", h))
     if re.search(URL, vt):
@@ -244,12 +299,12 @@ def check_note(dp, hp, tp, fp=None):
                 F.append("%s item without a link: %s" % (tk["ticker"], it["text"][:60]))
             if not it.get("date"):
                 F.append("%s item without a date: %s" % (tk["ticker"], it["text"][:60]))
-            if it.get("category") not in CATEGORIES:
+            if it.get("category") not in cats:
                 F.append("%s item has unknown category %r" % (tk["ticker"], it.get("category")))
     F += ["Also-today item without a link: " + a["text"][:60] for a in d.get("also_today") or [] if not a.get("links")]
     ai, names = d.get("ai") or [], set(d["list"]["hold"]) | set(d["list"]["watch"])
-    if len(ai) > 8:
-        F.append("AI section has %d items (max 8)" % len(ai))
+    if len(ai) > ai_max:
+        F.append("AI section has %d items (max %d)" % (len(ai), ai_max))
     for it in ai:
         if not it.get("links"):
             F.append("AI item without a link: " + it["text"][:60])
@@ -277,7 +332,8 @@ def check_note(dp, hp, tp, fp=None):
         W.append("sedi_names empty: the SEDI disclosure line will not show")
     size = len(h.encode("utf-8"))
     if size > MAX_KB * 1024:
-        F.append("HTML is %.1f KB, over the %d KB limit. Shorten items or move minor ones to Also today." % (size / 1024, MAX_KB))
+        F.append("HTML is %.1f KB, over the %d KB limit. %s" % (size / 1024, MAX_KB, "Shorten items or leave minor ones out "
+                 "(list them under Dropped in the admin email)." if v14 else "Shorten items or move minor ones to Also today."))
     elif size > WARN_KB * 1024:
         W.append("HTML is %.1f KB, close to the %d KB limit" % (size / 1024, MAX_KB))
     return F, W, "PASS (%.1f KB)" % (size / 1024)
